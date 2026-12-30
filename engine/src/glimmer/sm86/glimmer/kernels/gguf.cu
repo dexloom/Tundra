@@ -2,6 +2,7 @@
 #include "float_norm.cuh"
 #include "attn_mean.cuh"
 #include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
 #include <type_traits>
 #include "gguf_tile.cuh"
@@ -285,8 +286,9 @@ template<int T> D void rows1(const uint8_t* at,int from,int to,const uint2* x,co
         Codes<T> c[2];
         Header<T> h[2];
         uint4 v[4];
+        GlobalDirect gd;
         #pragma unroll
-        for(int y=0;y<2;y++){c[y].load(at+y*tile_bytes(T),l);h[y].load(at+y*tile_bytes(T),r,t/2);}
+        for(int y=0;y<2;y++){c[y].load(gd,at+y*tile_bytes(T),l);h[y].load(gd,at+y*tile_bytes(T),r,t/2);}
         #pragma unroll
         for(int i=0;i<4;i++)v[i]=a[i];
         float scale=scales[g];
@@ -309,7 +311,8 @@ template<int T> D void rows1(const uint8_t* at,int from,int to,const uint2* x,co
         if constexpr(kind(T)!=floats)
             #pragma unroll
             for(int y=0;y<2;y++){
-                float2 f=Header<T>::factors(at+y*tile_bytes(T),r);
+                GlobalDirect gd;
+                float2 f=Header<T>::factors(gd,at+y*tile_bytes(T),r);
                 acc[y]=add(acc[y],float(sum4(sum[y])),f.x*scale);
                 if constexpr(minimum){
                     U o=h[y].offsets(t%2);
@@ -608,6 +611,20 @@ struct Narrow16 {
 };
 // Q4_K needs more than 128 registers on CUDA 12.8. Preserve the default for other formats.
 template<int T> __global__ __launch_bounds__(32*Y16, T == 12 ? 3 : 0) void product16(Plan p){share<T>(p,Narrow16{});}
+// Direct 1-CTA-per-group launch for M=2..16 when groups already saturate the GPU:
+// zero split-K partials, zero __threadfence, zero atomicAdd, zero finish reduction.
+template<int T> __global__ __launch_bounds__(32*Y16, T == 12 ? 3 : 0) void direct16(Plan p){
+    extern __shared__ uint4 heap[];
+    int group=blockIdx.x,tile=group*Narrow16::tiles;
+    auto& w=p.part[choose(p,tile)];
+    auto go=[&](auto t){
+        constexpr int F=decltype(t)::value;
+        if constexpr(table_bytes(F)!=0)fill<F>(Narrow16::lut<F>(heap));
+        Narrow16{}.template run<F>(p,w,group,tile,0,p.blocks,nullptr,heap);
+    };
+    if constexpr(T!=0)go(std::integral_constant<int,T>{});
+    else dispatch(w.type,go);
+}
 // M=64..512. A CTA covers M128 x N128, one or two share an SM. Each of its
 // eight warps decodes two row tiles to 8-bit columns in shared memory, then
 // multiplies four tiles by four 16-row panels. An IMMA takes four cycles of an
@@ -912,6 +929,19 @@ template<int T> __global__ void row_norms(const uint8_t* codes,int blocks,float*
     if(!t)out[tile*8+r]=power2(float(sqrt(sum)));
 }
 void check(cudaError_t e){if(e)throw std::runtime_error(cudaGetErrorString(e));}
+struct DevCaps { int sms; int major; int minor; };
+DevCaps current_device_caps() {
+    static DevCaps cache[64]{};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return {82, 8, 6};
+    if (cache[dev].sms > 0) return cache[dev];
+    int sms = 82, maj = 8, minr = 6;
+    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+    cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
+    cudaDeviceGetAttribute(&minr, cudaDevAttrComputeCapabilityMinor, dev);
+    cache[dev] = {sms > 0 ? sms : 82, maj, minr};
+    return cache[dev];
+}
 Panel layout(void* scratch,size_t n){
     auto base=static_cast<char*>(scratch);
     Panel p;
@@ -971,9 +1001,21 @@ static void project(const bf* x,int m,Layout l,Part* part,int count,void* scratc
             total+=U(next-p.part[i].first/tiles)*blocks*p.cost[i];
         }
         // At least four blocks each, so that no share is empty.
+        // On Ada (sm_89), scale CTA target to actual SM count with wave-aligned mult_m16=2
+        // and use zero-fence direct16 when groups >= 2 * sms; other archs stay at 82 * (3 | 4/6).
+        const DevCaps caps = current_device_caps();
+        const bool is_sm89 = (caps.major == 8 && caps.minor == 9);
+        static const int env_m16 = std::getenv("GLIMMER_SHARES_M16") ? std::atoi(std::getenv("GLIMMER_SHARES_M16")) : 0;
+        static const int env_m1 = std::getenv("GLIMMER_SHARES_M1") ? std::atoi(std::getenv("GLIMMER_SHARES_M1")) : 0;
+        const int mult_m16 = env_m16 > 0 ? env_m16 : (is_sm89 ? 2 : 3);
+        const int mult_m1 = env_m1 > 0 ? env_m1 : (large ? 4 : 6);
+        static const int env_direct16 = std::getenv("GLIMMER_DIRECT16") ? std::atoi(std::getenv("GLIMMER_DIRECT16")) : -1;
+        const bool use_direct16 = (env_direct16 >= 0) ? (env_direct16 != 0 && groups >= caps.sms)
+                                                      : (is_sm89 && groups >= caps.sms * 2);
+        const int base_sms = is_sm89 ? caps.sms : 82;
         size_t floats=m==1?Narrow1::floats:Narrow16::floats;
         size_t room=(base+bytes-reinterpret_cast<char*>(p.partial))/(2*floats*sizeof(float));
-        int shares=int(std::min<size_t>({size_t(groups)*blocks/8+1,size_t(82*(m>1?3:large?4:6)),size_t(max_shares),room}));
+        int shares=int(std::min<size_t>({size_t(groups)*blocks/8+1,size_t(base_sms)*(m>1?mult_m16:mult_m1),size_t(max_shares),room}));
         p.each=total/shares;p.rest=total%shares;
         // Too many readers of large tiles slow each other down. The size of
         // shared memory limits how many CTAs an SM holds.
@@ -981,6 +1023,8 @@ static void project(const bf* x,int m,Layout l,Part* part,int count,void* scratc
             heap([](auto u){return sizeof(Local1<decltype(u)::value>);})),st>>>(p);
         else if(m==1)product1<T><<<shares,128,
             heap([](auto u){return sizeof(Local1<decltype(u)::value>);}),st>>>(p);
+        else if(use_direct16&&T!=0)direct16<T><<<groups,32*Y16,
+            heap([](auto u){return sizeof(Local16<decltype(u)::value>);}),st>>>(p);
         else product16<T><<<shares,32*Y16,
             heap([](auto u){return sizeof(Local16<decltype(u)::value>);}),st>>>(p);
     };

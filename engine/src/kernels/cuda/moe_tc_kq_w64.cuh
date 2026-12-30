@@ -2604,6 +2604,10 @@ static int moe_w64_tc_mode(int& sm_cnt_out, bool exp_mode_default_ok) {
     // Swap-AB INT8 Tensor Core across all 7 GSQ-RCO/K-quant formats from T>=8 through T=64), falling back to
     // mode 1 on other shapes; sm_86 under STRATA_RTX30_Q4=1 fast mode keeps mode 1.
     if (c == 2) return 10;
+    if (c == 1 && strata::core::rtx40_q4_fast(dev) &&
+        strata::core::rtx40_q4_feature_fast("STRATA_RTX40_Q4_MOE_W64_TC", true)) {
+        return 1;
+    }
     if (c == 1 && strata::core::rtx30_q4_fast(dev) &&
         strata::core::rtx30_q4_feature_fast("STRATA_RTX30_Q4_MOE_W64_TC", true)) {
         return 1;

@@ -46,6 +46,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "strata/core/rtx40_q4.hpp"
 
 #include "strata/quant/types.hpp"   // the type ids (GGUF's numbers, the same as ggml's): Strata's own table, no ggml.h
 
@@ -2951,6 +2952,7 @@ struct DevInfo {
     bool s121 = false;  // GB10 (sm_121, DGX Spark): 128-row tiles win from 65,536 routed rows a launch up (pick_ww)
     bool s86 = false;   // the sm_86 rule class, compute capability 8.0 / 8.6 / 8.9 (RTX A6000 / A40 / RTX 3090 class; A100 and RTX 40 since 11-12): the same default as s120 with 80+ SMs (STRATA_PF_FUSED_SM86=0 off)
     bool s120_mid_all = false;   // sm_120 with 150+ SMs takes the mid rule of the 100-149 SM cards (fused_tile::Card::mid_all; STRATA_PF_S120_MID_ALL)
+    bool kq_ada = false;         // an RTX 40 card under STRATA_RTX40_Q4: the K-quant tile line reaches 100-144 SMs (fused_tile::Card::kq_ada; STRATA_RTX40_Q4_KQ_TILE=0 off)
     int sms = 0, occ = 1;
     int occ_nt = 0;     // blocks per multiprocessor of the NT = 256 kernels (0: not set up)
     bool ws = false;    // STRATA_PF_FUSED_WS: the warp-specialized kernels are set up
@@ -2966,6 +2968,7 @@ struct DevInfo {
     bool kqd = false;   // with kq: the Q5_K / Q6_K down kernels are set up too (kKqDownGeo only: Qwen4's UD-Q4_K_XL, STRATA_PF_FUSED_KQD)
     int occ_kqd5 = 1, occ_kqd6 = 1;   // their blocks per multiprocessor (the Q5_K and the Q6_K down's own)
     int occ_iq_down = 0;  // minimum occupancy of both tile sizes across the signed IQ downs
+    int occ_iq1m_gu = 0;  // sm_89 q4_lite: IQ1_M gate/up fused prefill (GSQ-RCO Layer 1 -> 40/40 fused)
     bool kqd4 = false;  // the Q4_K down kernel is set up too (UD-IQ4_XS: an IQ4_XS gate/up with a Q4_K down; kKqDownGeo, STRATA_PF_FUSED_KQD)
     int occ_kqd4 = 1;
     bool q8d = false;   // sm_80+ with STRATA_PF_FUSED_Q8D=1: the same Q8_0 down kernels behind an i-quant gate/up (opt-in, phase 4; their occupancy is occ_kq8)
@@ -3242,6 +3245,9 @@ const DevInfo& dev_info() {
         return v == nullptr || v[0] == '\0' ? (kKqDownGeo || strata::prefill::fused_tile::kS120MidAllDefault) : v[0] != '0';
     }();
     d.s120_mid_all = mid_all;
+    // STRATA_RTX40_Q4_KQ_TILE=0: an RTX 40 card under STRATA_RTX40_Q4 keeps the K-quant tile rule of the class (64 rows below 56 an expert).  Unset = the 128-row line of the 80-99 SM cards, as the card took it
+    // since STRATA_RTX40_Q4 came; before, the line was widened for every 100-144 SM card of the class (A100 included), which nothing measured.
+    d.kq_ada = strata::core::rtx40_q4_active(dev) && strata::core::rtx40_q4_env_sub("STRATA_RTX40_Q4_KQ_TILE", true);
     major = strata::cc_major_of(major);   // STRATA_EMULATE_CC counts (tests)
     minor = strata::cc_minor_of(minor);
     cudaDeviceGetAttribute(&d.sms, cudaDevAttrMultiProcessorCount, dev);
@@ -3311,6 +3317,8 @@ const DevInfo& dev_info() {
         if (d.ok && setup_one<T_IQ2_XXS, false>(iq_occ) && setup_one<T_IQ2_XS, false>(iq_occ) &&
             setup_one<T_IQ2_S, false>(iq_occ) && setup_one<T_IQ3_XXS, false>(iq_occ) && setup_one<T_IQ3_S, false>(iq_occ))
             d.occ_iq_down = iq_occ;
+        if (int o1m = 1 << 20; d.ok && setup_one<T_IQ1_M, true>(o1m))
+            d.occ_iq1m_gu = o1m;
     }
     // STRATA_PF_FUSED_Q50=1 (opt-in on CUDA, off by default): the Q5_0 down projections (UD-IQ4_XS v31: 33 of 48 layers, which have
     // no MMQ tile here and otherwise take the dequantize + FP16 GEMM path) on native_kernel - the decode is the HIP kernels'
@@ -3556,6 +3564,7 @@ bool kqp_strix_h11p_wanted() {
 bool gu_covered(int t) {
     return t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS
 #if !defined(__HIPCC__)
+           || (t == T_IQ1_M && dev_info().occ_iq1m_gu > 0)          // q4_lite: IQ1_M gate/up (GSQ-RCO Layer 1 -> 40/40 fused)
            || (t == T_Q2_0 && (dev_info().t75 || dev_info().q2n))   // Q2_0 gate/up: the Turing opt-in, or STRATA_PF_FUSED_Q2N=1 on sm_80+
            || ((t == T_Q4_K || t == T_Q5_K) && dev_info().kq)       // STRATA_PF_FUSED_KQ=1 and its kernels set up
            || (t == T_Q8_0 && dev_info().q8gu)                      // STRATA_PF_FUSED_Q8GU=1 and its kernels set up
@@ -3912,7 +3921,7 @@ int pick_ww(int64_t n, int n_expert, bool staged, bool wide, int kq) {
     // the rule itself (the card classes, the thresholds and the measurements behind them) is include/strata/prefill/fused_tile_rule.hpp, a pure function the unit test
     // tests/prefill/fused_tile_rule_test.cpp pins for every measured card class.  STRATA_PF_TILE_DEBUG=1 prints the choice of every launch of a class that has its own rule.
     const DevInfo& d = dev_info();
-    const strata::prefill::fused_tile::Pick pk = strata::prefill::fused_tile::pick({d.s120, d.s121, d.sms, d.s86, d.s120_mid_all}, n, n_expert, staged, wide, kq);
+    const strata::prefill::fused_tile::Pick pk = strata::prefill::fused_tile::pick({d.s120, d.s121, d.sms, d.s86, d.s120_mid_all, d.kq_ada}, n, n_expert, staged, wide, kq);
     using strata::prefill::fused_tile::Why;
     if (pk.why != Why::kBand) {
         static const bool dbg = [] { const char* v = std::getenv("STRATA_PF_TILE_DEBUG"); return v != nullptr && v[0] == '1'; }();
@@ -4141,7 +4150,9 @@ bool native_supported(int gu_type, int d_type) {
 #if !defined(__HIPCC__)
     if (iq_down_format(d_type)) {
         const DevInfo& d = dev_info();
-        return strata::prefill::fused_tile::default_gate_format(gu_type) && d_covered_on(d_type, d) &&
+        const bool gu_ok = strata::prefill::fused_tile::default_gate_format(gu_type) ||
+                           (gu_type == T_IQ1_M && strata::core::rtx40_q4_fast());
+        return gu_ok && d_covered_on(d_type, d) &&
                (env == 1 || strata::prefill::fused_tile::takes_by_default({d.s120, d.s121, d.sms, d.s86}, false, false, false));
     }
     // CUDA, a K-quant gate/up: a Q4_K / Q5_K gate/up with a Q5_1 (or, with the Q8_0 down kernels set up, Q8_0) down takes the fused
@@ -4541,6 +4552,8 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                        (!iq_down_format(g.d_type) || strata::prefill::fused_tile::default_gate_format(g.gu_type)
 #if defined(__HIPCC__)
                         || (d.w12 && r9700_fused_moe_on()) || (d.w12 && kqp_r9700_pf_on()) || (d.g1151 && kqp_strix_pf_on())
+#else
+                        || (g.gu_type == T_IQ1_M && d.occ_iq1m_gu > 0)
 #endif
                        );
 #if defined(STRATA_HIP_GFX1150) && !defined(STRATA_FUSED_GEO_N_EMBD)
@@ -5000,6 +5013,13 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         case T_IQ2_S: launch<T_IQ2_S, true>(ww, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
         case T_IQ3_XXS: launch<T_IQ3_XXS, true>(ww, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
         case T_IQ3_S: launch<T_IQ3_S, true>(ww, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
+        case T_IQ1_M:
+#if !defined(__HIPCC__)
+            launch<T_IQ1_M, true>(ww, (unsigned) std::min<int64_t>(tiles * (GU_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_iq1m_gu), b, g, tb, xa, src, ha, nullptr, s);
+#else
+            launch<T_IQ1_M, true>(ww, g_gu, b, g, tb, xa, src, ha, nullptr, s);
+#endif
+            break;
         case T_Q2_0: launch<T_Q2_0, true>(ww, g_gu, b, g, tb, xa, src, ha, nullptr, s); break;
 #if !defined(__HIPCC__)   // (STRATA_PF_FUSED_Q8GU=1, gu_covered checked d.q8gu above; a HIP build returns above and has no such instance)
         case T_Q8_0:

@@ -56,6 +56,19 @@ D uint2 stream2(const uint8_t* p){return *reinterpret_cast<const uint2*>(p);}
 D U stream1(const uint8_t* p){return *reinterpret_cast<const U*>(p);}
 D U stream16(const uint8_t* p){return *reinterpret_cast<const unsigned short*>(p);}
 D U stream8(const uint8_t* p){return *p;}
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+D uint4 gstream(const uint8_t* p){return __ldcs(reinterpret_cast<const uint4*>(p));}
+D uint2 gstream2(const uint8_t* p){return __ldcs(reinterpret_cast<const uint2*>(p));}
+D U gstream1(const uint8_t* p){return __ldcs(reinterpret_cast<const U*>(p));}
+D U gstream16(const uint8_t* p){return __ldcs(reinterpret_cast<const unsigned short*>(p));}
+D U gstream8(const uint8_t* p){return __ldcs(p);}
+#else
+D uint4 gstream(const uint8_t* p){return stream(p);}
+D uint2 gstream2(const uint8_t* p){return stream2(p);}
+D U gstream1(const uint8_t* p){return stream1(p);}
+D U gstream16(const uint8_t* p){return stream16(p);}
+D U gstream8(const uint8_t* p){return stream8(p);}
+#endif
 // Where Codes and Header take the bytes of a tile from.
 struct Direct {
     D uint4 four(const uint8_t* p){return stream(p);}
@@ -64,6 +77,14 @@ struct Direct {
     D U half(const uint8_t* p){return stream16(p);}
     D U byte(const uint8_t* p){return stream8(p);}
 };
+// Streaming global-memory loader (uses __ldcs on sm_89+ to preserve 72 MiB L2 for activations/KV).
+struct GlobalDirect {
+    D uint4 four(const uint8_t* p){return gstream(p);}
+    D uint2 two(const uint8_t* p){return gstream2(p);}
+    D U one(const uint8_t* p){return gstream1(p);}
+    D U half(const uint8_t* p){return gstream16(p);}
+    D U byte(const uint8_t* p){return gstream8(p);}
+};
 // The first pass only starts the loads. The second one, a block later,
 // repeats the calls and finds the words in registers.
 template<int N> struct Ahead {
@@ -71,11 +92,11 @@ template<int N> struct Ahead {
     int n;
     bool ready;
     D U put(U x){return ready?w[n++]:w[n++]=x;}
-    D uint4 four(const uint8_t* p){uint4 v={};if(!ready)v=stream(p);return {put(v.x),put(v.y),put(v.z),put(v.w)};}
-    D uint2 two(const uint8_t* p){uint2 v={};if(!ready)v=stream2(p);return {put(v.x),put(v.y)};}
-    D U one(const uint8_t* p){return put(ready?0:stream1(p));}
-    D U half(const uint8_t* p){return put(ready?0:stream16(p));}
-    D U byte(const uint8_t* p){return put(ready?0:stream8(p));}
+    D uint4 four(const uint8_t* p){uint4 v={};if(!ready)v=gstream(p);return {put(v.x),put(v.y),put(v.z),put(v.w)};}
+    D uint2 two(const uint8_t* p){uint2 v={};if(!ready)v=gstream2(p);return {put(v.x),put(v.y)};}
+    D U one(const uint8_t* p){return put(ready?0:gstream1(p));}
+    D U half(const uint8_t* p){return put(ready?0:gstream16(p));}
+    D U byte(const uint8_t* p){return put(ready?0:gstream8(p));}
 };
 D float half_bits(U x){return __half2float(__ushort_as_half(x));}
 D U bfe(U x,int bit,int width){return (x>>bit)&((1u<<width)-1);}

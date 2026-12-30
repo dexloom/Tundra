@@ -28,6 +28,7 @@
 // <cuda_runtime.h> pulls in - so included before it, the file does not compile in ANY HIP build.
 #include "gemm_r9700.inc"
 #if !defined(__HIPCC__)
+#include "strata/core/rtx40_q4.hpp"
 #ifdef STRATA_RTX30_CUDA
 #include "strata/core/rtx30_q4.hpp"
 #include "strata/kernels/dense_i8_tc.hpp"
@@ -38,6 +39,7 @@
 #ifdef STRATA_RTX30_CUDA
 #include "gemm_ampere_i8.cuh"
 #endif  // STRATA_RTX30_CUDA
+#include "gemm_ada_fp8.cuh"
 #include "gemm_mxfp8.cuh"
 #endif
 
@@ -1110,6 +1112,7 @@ Gemm::~Gemm() {
 #endif
 #if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
     delete static_cast<strata::prefill::mxfp8::State*>(mxfp8_state_);
+    delete static_cast<strata::prefill::ada_fp8::State*>(ada_fp8_state_);
 #ifdef STRATA_RTX30_CUDA
     delete static_cast<strata::prefill::ampere_i8::State*>(ampere_i8_state_);
 #endif  // STRATA_RTX30_CUDA
@@ -1165,6 +1168,9 @@ void Gemm::invalidate_x_cache() {
     if (ampere_i8_state_) {
         static_cast<strata::prefill::ampere_i8::State*>(ampere_i8_state_)->invalidate_x();
     }
+    if (ada_fp8_state_) {
+        static_cast<strata::prefill::ada_fp8::State*>(ada_fp8_state_)->invalidate_x();
+    }
 #endif
 }
 
@@ -1204,6 +1210,9 @@ void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, siz
 #if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
     if (mxfp8_state_) {
         static_cast<strata::prefill::mxfp8::State*>(mxfp8_state_)->rebind_ws(workspace_, ws_bytes);
+    }
+    if (ada_fp8_state_) {
+        static_cast<strata::prefill::ada_fp8::State*>(ada_fp8_state_)->rebind_ws(workspace_, ws_bytes);
     }
 #ifdef STRATA_RTX30_CUDA
     if (ampere_i8_state_) {
@@ -1820,6 +1829,38 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
             return;
         }
     }
+    // STRATA_RTX40_Q4_FP8_TAIL=1 (opt-in; gemm_ada_fp8.cuh): a row count that is no multiple of 16 never reached the FP8 path below.
+    // The first T - T % 16 rows go through this function again (and so to that path), the 1..15 rows left take the FP16 path.
+    if ((ldx == 0 || ldx == K) && ldy == N && T >= 256 + 16 && (T & 15) != 0 && N >= 1024 && K >= 1024 && (N & 15) == 0 && (K & 15) == 0 &&
+        !mxfp8_nocache_ && strata::prefill::ada_fp8::tail_split()) {
+        int a89_dev = 0;
+        if (cudaGetDevice(&a89_dev) == cudaSuccess && strata::prefill::ada_fp8::enabled_for_device(a89_dev)) {
+            const int64_t t_al = T & ~(int64_t) 15;
+            bf16(X, W, Y, t_al, N, K, ldy, beta, ldx, x_f16);
+            bf16(X + t_al * K, W, Y + t_al * ldy, T - t_al, N, K, ldy, beta, ldx, x_f16);
+            return;
+        }
+    }
+    if ((ldx == 0 || ldx == K) && T >= 256 && N >= 1024 && K >= 1024 && (T & 15) == 0 && (N & 15) == 0 && (K & 15) == 0) {
+        int a89_dev = 0;
+        if (cudaGetDevice(&a89_dev) == cudaSuccess && strata::prefill::ada_fp8::enabled_for_device(a89_dev)) {
+            auto* fs = static_cast<strata::prefill::ada_fp8::State*>(ada_fp8_state_);
+            if (fs == nullptr) {
+                fs = new strata::prefill::ada_fp8::State();
+                ada_fp8_state_ = fs;
+            }
+            const void* w_key = mxfp8_nocache_ ? nullptr : (const void*) W;
+#ifdef STRATA_RTX30_CUDA
+            const uint64_t ep = x_epoch_;
+#else
+            const uint64_t ep = 0;
+#endif
+            if (fs->init(workspace_, ws_bytes_) &&
+                fs->run_fp8(X, !x_f16, ep, w_key, -2, nullptr, W, true, Y, T, N, K, ldy, beta, (cudaStream_t) stream_)) {
+                return;
+            }
+        }
+    }
 #ifdef STRATA_RTX30_CUDA
     if ((ldx == 0 || ldx == K) && T >= 64 && N >= 64 && K >= 128) {
         int a86_dev = 0;
@@ -2299,6 +2340,56 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         if (dctx.used_scratch && dctx.side_free)
             (void) cudaEventRecord((cudaEvent_t) dctx.side_free, (cudaStream_t) stream_);
     }
+    // STRATA_RTX40_Q4_FP8_TAIL=1 (opt-in; gemm_ada_fp8.cuh): a row count that is no multiple of 16 never reached the FP8 path below.
+    // The first T - T % 16 rows go through this function again (and so to that path), the 1..15 rows left take the FP16 path.
+    if ((ldx == 0 || ldx == K) && (ldy == 0 || ldy == N) && T >= 256 + 16 && (T & 15) != 0 && N >= 1024 && K >= 1024 && (N & 15) == 0 &&
+        (K & 15) == 0 && !mxfp8_nocache_ && strata::prefill::ada_fp8::tail_split()) {
+        int a89_dev = 0;
+        if (cudaGetDevice(&a89_dev) == cudaSuccess && strata::prefill::ada_fp8::enabled_for_device(a89_dev)) {
+            const int64_t t_al = T & ~(int64_t) 15;
+            native(X, ggml_type, W_blocks, Y, t_al, N, K, ldy, beta, ldx, X_bf16);
+            native(X + t_al * K, ggml_type, W_blocks, Y + t_al * N, T - t_al, N, K, ldy, beta, ldx,
+                   X_bf16 != nullptr ? X_bf16 + t_al * K : nullptr);
+            return;
+        }
+    }
+    if ((ldx == 0 || ldx == K) && T >= 256 && N >= 1024 && K >= 1024 && (T & 15) == 0 && (N & 15) == 0 && (K & 15) == 0) {
+        int a89_dev = 0;
+        if (cudaGetDevice(&a89_dev) == cudaSuccess && strata::prefill::ada_fp8::enabled_for_device(a89_dev)) {
+            auto* fs = static_cast<strata::prefill::ada_fp8::State*>(ada_fp8_state_);
+            if (fs == nullptr) {
+                fs = new strata::prefill::ada_fp8::State();
+                ada_fp8_state_ = fs;
+            }
+            const void* w_key = mxfp8_nocache_ ? nullptr : (const void*) W_blocks;
+#ifdef STRATA_RTX30_CUDA
+            const uint64_t ep = x_epoch_;
+#else
+            const uint64_t ep = 0;
+#endif
+            // A weight with no key, one an earlier call found no room for, or a shape cuBLASLt has no FP8 algorithm for: run_fp8 would
+            // return false, so leave before the dequantize below (the paths after this block dequantize for themselves).
+            if (fs->init(workspace_, ws_bytes_) && fs->shape_ok(T, N, K) &&
+                (fs->has_weight(w_key, ggml_type, N, K) || fs->may_cache(w_key))) {
+                bool ok = false;
+                if (fs->has_weight(w_key, ggml_type, N, K)) {
+                    // Held as FP8 already: neither the Q8_0 blocks nor an FP16 image are read, so nothing is dequantized.
+                    ok = fs->run_fp8(X, false, ep, w_key, ggml_type, nullptr, nullptr, false, Y, T, N, K, ldy, beta,
+                                     (cudaStream_t) stream_);
+                } else if (ggml_type == 8 && (K & 31) == 0 && ((uintptr_t) W_blocks & 1u) == 0) {
+                    ok = fs->run_fp8(X, false, ep, w_key, ggml_type, W_blocks, nullptr, false, Y, T, N, K, ldy, beta,
+                                     (cudaStream_t) stream_);
+                } else if (N * K <= scratch_elems_) {
+                    if (side_scratch_) (void) cudaStreamWaitEvent((cudaStream_t) stream_, (cudaEvent_t) side_ready_[0], 0);
+                    strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
+                    ok = fs->run_fp8(X, false, ep, w_key, ggml_type, nullptr, scratch_, false, Y, T, N, K, ldy, beta,
+                                     (cudaStream_t) stream_);
+                    if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
+                }
+                if (ok) return;
+            }
+        }
+    }
 #ifdef STRATA_RTX30_CUDA
     if ((ldx == 0 || ldx == K) && T >= 64 && N >= 64 && K >= 128) {
         int a86_dev = 0;
@@ -2633,11 +2724,17 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
 #else
 #ifdef STRATA_RTX30_CUDA
             int rtx30_dev = 0;
-            const bool rtx30_w16 = (cudaGetDevice(&rtx30_dev) == cudaSuccess) &&
-                                   strata::core::rtx30_q4_active(rtx30_dev);
+            const bool got_dev = (cudaGetDevice(&rtx30_dev) == cudaSuccess);
+            const bool rtx30_w16 = got_dev && strata::core::rtx30_q4_active(rtx30_dev);
+            const bool rtx40_w16 = got_dev && strata::core::rtx40_q4_active(rtx30_dev) &&
+                                   strata::core::rtx40_q4_env_sub("STRATA_RTX40_Q4_PF_W16_CACHE", true);
             if (w16_auto_default_().load()) {
                 w16_budget_ = 16ll << 30;
                 w16_reserve_ = kW16AutoReserve;
+            } else if (rtx40_w16) {
+                // Bit-exact FP16 dense weight cache on sm_89 Ada (feeds unlocked 331 TFLOPS FP16/FP32-acc TC directly).
+                w16_budget_ = 6ll << 30;
+                w16_reserve_ = 4ll << 30;
             } else if (rtx30_w16) {
                 // Bit-exact FP16 dense weight cache on sm_86 when free VRAM stays >= 3 GiB (zero stolen expert slots).
                 w16_budget_ = 6ll << 30;
