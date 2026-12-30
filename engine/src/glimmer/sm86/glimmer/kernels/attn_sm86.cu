@@ -428,10 +428,21 @@ void attention(Cache c,int m,int chunk,const B *q,const B *gate,B *out,
     // Keep the wide tiles selectable for TP and occupancy experiments.
     static const int override_gqa=getenv("GLIMMER_GQA")?atoi(getenv("GLIMMER_GQA")):0;
     const int pack=override_gqa?override_gqa:(c.global?4:2);
-    // One resident 87 KiB CTA per SM. Once there are more than 82
+    // One resident 87 KiB CTA per SM. Once there are more than sm_count
     // populated tiles, GQA sharing wins back throughput.
     static const int slab=getenv("GLIMMER_SLAB")?atoi(getenv("GLIMMER_SLAB")):-1;
-    const bool few=splits(c,chunk)*c.heads<=82;
+    static int sm_count_cache[64]{};
+    int cur_dev=0, sms=82;
+    if(cudaGetDevice(&cur_dev)==cudaSuccess && cur_dev>=0 && cur_dev<64){
+        if(!sm_count_cache[cur_dev]){
+            int v=0;
+            if(cudaDeviceGetAttribute(&v,cudaDevAttrMultiProcessorCount,cur_dev)==cudaSuccess && v>0)
+                sm_count_cache[cur_dev]=v;
+            else sm_count_cache[cur_dev]=82;
+        }
+        sms=sm_count_cache[cur_dev];
+    }
+    const bool few=splits(c,chunk)*c.heads<=sms;
     if(c.tree&&!ordered){
         if(m>16)throw std::invalid_argument("tree attention width");
         if(pack==2)launch_tree<2>(c,m,chunk,q,p,stream);

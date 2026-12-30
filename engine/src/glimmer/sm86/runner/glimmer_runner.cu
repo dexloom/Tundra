@@ -1632,9 +1632,31 @@ struct Session final : TokenStream {
         int suffix=p-cached;
         while(batch>128&&suffix<batch)batch/=2;
         int chunks=(suffix-1)/batch,last=suffix-chunks*batch;
+        // For GGUF wide prefill, drain large ragged remainders (65..511 tokens, when last != batch)
+        // using 256/128/64-row Tensor Core steps instead of up to 31 separate 16-row decode-width steps.
+        std::vector<int> mid_steps;
+        if(ranks[0]->head.l.ggml&&batch>64&&last!=batch&&!directed&&env("GLIMMER_PP_MID",1)){
+            int rem=last;
+            int sim_pos=cached+chunks*batch;
+            int sim_saved=cached;
+            for(int i=0;i<chunks;i++){
+                int e=cached+(i+1)*batch;
+                if(resident&&options->reuse&&e-sim_saved==d::W)sim_saved=e;
+            }
+            for(int w:{256,128,64}){
+                while(w<batch&&rem>w){
+                    if(resident&&options->reuse&&sim_pos+w-sim_saved>d::W)break;
+                    mid_steps.push_back(w);
+                    rem-=w;
+                    sim_pos+=w;
+                    if(resident&&options->reuse&&sim_pos-sim_saved==d::W)sim_saved=sim_pos;
+                }
+            }
+            last=rem;
+        }
         // Pack a short ragged tail into one causal 128-row block. Never
         // overwrite a live draft-ring slot by speculatively padding it.
-        int pad=batch>128&&last>64&&last<128&&p+128-last<=std::min(d::W,ranks[0]->allocation)
+        int pad=mid_steps.empty()&&batch>128&&last>64&&last<128&&p+128-last<=std::min(d::W,ranks[0]->allocation)
                 &&env("GLIMMER_PP_PAD",1)?128-last:0;
         int tail=last==batch||pad?0:(last-1)/16;
         last-=16*tail;
@@ -1723,26 +1745,51 @@ struct Session final : TokenStream {
             each([&](Rank& r){r.transfer(saved,end,false);});
             saved=end;
         };
-        for(int i=0;i<chunks+tail;i++){
-            int need=cached+std::min(i+1,chunks)*batch+std::max(0,i+1-chunks)*16;
-            if(grow&&need>reach){
-                reach=level(need);
+        int cur_pos=cached;
+        for(int i=0;i<chunks;i++){
+            cur_pos+=batch;
+            if(grow&&cur_pos>reach){
+                reach=level(cur_pos);
                 sync();
                 each([&](Rank& r){capture_prompt(r,i);});
             }
             if(cpu_embed){
                 each([&](Rank& r){
                     if(i<early)r.prefill(batch,false,false);
-                    else if(i<chunks)r.prefill(batch,false,(resident&&drafts)||!serial);
-                    else r.prefill(16,false,(resident&&drafts)||!serial);
+                    else r.prefill(batch,false,(resident&&drafts)||!serial);
                 });
             }else{
-                each([&](Rank& r){CU((i<early?r.early:i<chunks?r.pre:r.tail)->replay(r.stream));});
+                each([&](Rank& r){CU((i<early?r.early:r.pre)->replay(r.stream));});
             }
             capture_taps();
-            int end=cached+std::min(i+1,chunks)*batch+std::max(0,i+1-chunks)*16;
-            if(resident&&options->reuse&&end-saved==d::W)snapshot(end);
+            if(resident&&options->reuse&&cur_pos-saved==d::W)snapshot(cur_pos);
             if(i==0||i%8==7){sync();if(!i)mesh.verify();}
+        }
+        for(int mw:mid_steps){
+            cur_pos+=mw;
+            if(grow&&cur_pos>reach){
+                reach=level(cur_pos);
+                sync();
+                each([&](Rank& r){set_bucket(r,reach);});
+            }
+            each([&](Rank& r){r.prefill(mw,false,(resident&&drafts)||!serial);});
+            capture_taps();
+            if(resident&&options->reuse&&cur_pos-saved==d::W)snapshot(cur_pos);
+        }
+        for(int i=0;i<tail;i++){
+            cur_pos+=16;
+            if(grow&&cur_pos>reach){
+                reach=level(cur_pos);
+                sync();
+                each([&](Rank& r){capture_prompt(r,chunks+i);});
+            }
+            if(cpu_embed){
+                each([&](Rank& r){r.prefill(16,false,(resident&&drafts)||!serial);});
+            }else{
+                each([&](Rank& r){CU(r.tail->replay(r.stream));});
+            }
+            capture_taps();
+            if(resident&&options->reuse&&cur_pos-saved==d::W)snapshot(cur_pos);
         }
         sync();
         if(grow||(cpu_embed&&first_out))each([&](Rank& r){

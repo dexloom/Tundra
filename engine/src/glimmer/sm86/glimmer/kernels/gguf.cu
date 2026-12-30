@@ -912,6 +912,16 @@ template<int T> __global__ void row_norms(const uint8_t* codes,int blocks,float*
     if(!t)out[tile*8+r]=power2(float(sqrt(sum)));
 }
 void check(cudaError_t e){if(e)throw std::runtime_error(cudaGetErrorString(e));}
+int current_device_sms() {
+    static int cache[64]{};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 82;
+    if (cache[dev] > 0) return cache[dev];
+    int sms = 82;
+    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+    cache[dev] = sms > 0 ? sms : 82;
+    return cache[dev];
+}
 Panel layout(void* scratch,size_t n){
     auto base=static_cast<char*>(scratch);
     Panel p;
@@ -971,9 +981,11 @@ static void project(const bf* x,int m,Layout l,Part* part,int count,void* scratc
             total+=U(next-p.part[i].first/tiles)*blocks*p.cost[i];
         }
         // At least four blocks each, so that no share is empty.
+        // Scale CTA target to actual device SM count (82 on RTX 3090, 108 on A100, 128 on RTX 4090).
+        const int sms = current_device_sms();
         size_t floats=m==1?Narrow1::floats:Narrow16::floats;
         size_t room=(base+bytes-reinterpret_cast<char*>(p.partial))/(2*floats*sizeof(float));
-        int shares=int(std::min<size_t>({size_t(groups)*blocks/8+1,size_t(82*(m>1?3:large?4:6)),size_t(max_shares),room}));
+        int shares=int(std::min<size_t>({size_t(groups)*blocks/8+1,size_t(sms)*(m>1?3:large?4:6),size_t(max_shares),room}));
         p.each=total/shares;p.rest=total%shares;
         // Too many readers of large tiles slow each other down. The size of
         // shared memory limits how many CTAs an SM holds.
